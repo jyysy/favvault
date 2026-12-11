@@ -1,0 +1,42 @@
+{
+  "action": {
+    "default_popup": "src/popup.html",
+    "default_title": "FavVault · 藏好"
+  },
+  "background": {
+    "service_worker": "src/background.js"
+  },
+  "content_scripts": [
+    {
+      "js": [
+        "src/core.js",
+        "src/content.js"
+      ],
+      "matches": [
+        "https://www.xiaohongshu.com/*",
+        "https://www.zhihu.com/*",
+        "https://zhuanlan.zhihu.com/*"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "description": "一键把小红书/知乎收藏备份到本地：增量备份、本地搜索、导出 Markdown。零订阅、无账号、数据不出本地。",
+  "host_permissions": [
+    "https://www.xiaohongshu.com/*",
+    "https://www.zhihu.com/*",
+    "https://zhuanlan.zhihu.com/*"
+  ],
+  "icons": {
+    "128": "icons/icon128.png",
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png"
+  },
+  "manifest_version": 3,
+  "name": "FavVault · 藏好 — 收藏防丢",
+  "permissions": [
+    "storage",
+    "activeTab"
+  ],
+  "version": "0.2.0"
+}

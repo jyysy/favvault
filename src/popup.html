@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>FavVault · 藏好</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="popup">
+  <h1>FavVault <span>· 藏好</span></h1>
+  <p class="hint">把小红书 / 知乎收藏备份到本地，平台删了你还有。</p>
+  <div id="stats" class="stats">本地已备份：读取中…</div>
+  <label class="limit-label" for="limit">单次采集上限
+    <select id="limit">
+      <option value="100">100 条（快）</option>
+      <option value="300">300 条</option>
+      <option value="500" selected>500 条（推荐）</option>
+      <option value="1000">1000 条（慢）</option>
+    </select>
+  </label>
+  <p class="hint small">采集会慢慢滚动页面（随机间隔），避免触发平台风控；中途可随时停止，已采集的会保存。</p>
+  <button id="backup" class="primary">备份当前页收藏</button>
+  <button id="stop" class="danger" hidden>停止采集（已采集的会保存）</button>
+  <button id="openViewer">打开我的收藏库</button>
+  <p id="status" class="status" role="status"></p>
+  <p class="privacy">零订阅 · 无账号 · 数据只存在你的浏览器本地，不上传任何服务器。</p>
+  <script src="core.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

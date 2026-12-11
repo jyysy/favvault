@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>我的收藏库 · FavVault</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="viewer">
+  <header>
+    <h1>FavVault <span>· 藏好</span></h1>
+    <p class="hint">你的收藏都在本地。搜得到、导得走、平台删了也不怕。</p>
+  </header>
+  <div class="toolbar">
+    <input id="search" type="search" placeholder="搜索标题、作者、内容…（多个词用空格隔开）">
+    <select id="platform" aria-label="按平台筛选">
+      <option value="all">全部平台</option>
+      <option value="xiaohongshu">小红书</option>
+      <option value="zhihu">知乎</option>
+    </select>
+    <select id="status" aria-label="按状态筛选">
+      <option value="all">全部状态</option>
+      <option value="alive">正常</option>
+      <option value="deleted">平台可能已删除</option>
+    </select>
+    <select id="sort" aria-label="排序方式">
+      <option value="backup-desc" selected>备份时间：新 → 旧</option>
+      <option value="backup-asc">备份时间：旧 → 新</option>
+      <option value="confirmed-desc">最近确认优先</option>
+      <option value="title">按标题</option>
+    </select>
+    <button id="exportMd">导出 Markdown (.zip)</button>
+    <button id="exportJson">导出 JSON</button>
+  </div>
+  <p id="count" class="stats"></p>
+  <main id="list" class="list"></main>
+  <section id="empty" class="empty" hidden>
+    <h2>还没有备份过收藏</h2>
+    <ol class="empty-steps">
+      <li>在浏览器里打开<strong>小红书</strong>或<strong>知乎</strong>，进入你的<strong>收藏页 / 收藏夹</strong>；</li>
+      <li>点浏览器工具栏的 <strong>FavVault 图标</strong>；</li>
+      <li>点「<strong>备份当前页收藏</strong>」，等它慢慢滚动采集完（中途可停止，已采集的会保存）；</li>
+      <li>回到这个页面，就能搜索、筛选和导出你的全部收藏了。</li>
+    </ol>
+    <p>数据只存在你的浏览器本地，不上传任何服务器。平台上删掉的收藏，这里还会留着。</p>
+  </section>
+  <p id="noResult" class="empty" hidden>没有符合当前搜索 / 筛选条件的收藏。换个关键词，或把筛选改回「全部」试试。</p>
+  <script src="core.js"></script>
+  <script src="viewer.js"></script>
+</body>
+</html>

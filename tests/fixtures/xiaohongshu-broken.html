@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<!-- Simulated Xiaohongshu cards with missing fields: no author, no cover,
+     empty title, malformed href. Extraction must not crash. -->
+<html><body>
+<nav><a href="/explore">发现</a></nav>
+<div class="feeds-page">
+  <section class="note-item">
+    <a href="/explore/brokennote0001"></a>
+  </section>
+  <section class="note-item">
+    <a class="title" href="/explore/brokennote0002">只有标题没有作者和封面的笔记</a>
+  </section>
+  <section class="note-item">
+    <a href="/explore/brokennote0003"><img src="javascript:alert(1)"></a>
+    <a class="title" href="/explore/brokennote0003">封面链接异常的笔记</a>
+    <div class="author"><span class="name"></span></div>
+  </section>
+  <section class="note-item">
+    <a href="not a url at all">坏链接</a>
+    <a href="/user/profile/someone">作者主页不是内容</a>
+  </section>
+</div>
+</body></html>

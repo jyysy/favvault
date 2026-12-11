@@ -1,0 +1,10 @@
+{
+  "description": "FavVault · 藏好 — 把小红书/知乎收藏备份到本地的 Chrome 扩展",
+  "license": "MIT",
+  "name": "favvault",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/core.test.js"
+  },
+  "version": "0.2.0"
+}
