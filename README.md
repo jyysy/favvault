@@ -79,6 +79,7 @@ src/popup.*       插件弹窗
 src/viewer.*      本地收藏库页面
 tests/            Node 内置测试 + fixture 页面
 docs/TESTING.md   全链路验证说明（已实测 vs 未实测）
+docs/PRIVACY.md   隐私政策（数据不出本地）
 docs/PROMOTION.md 宣传文案包与推广渠道清单
 ```
 
