@@ -19,14 +19,39 @@
       cardSelector: 'section.note-item, .note-item, [class*="note-item"], [class*="feeds-page"] section',
       authorSelector: '[class*="author"] [class*="name"], [class*="author-name"], .name',
       titleSelector: '[class*="title"], .title',
+      excerptSelector: '[class*="desc"], [class*="content"]',
     },
     zhihu: {
       cardSelector: '.ContentItem, .List-item, [class*="ContentItem"]',
       authorSelector: '.AuthorInfo-name, [class*="AuthorInfo"] a, .UserLink-link',
       titleSelector: '.ContentItem-title, h2, [class*="title"]',
+      excerptSelector: '.RichContent-inner, .RichText, [class*="RichContent"]',
     },
-    generic: { cardSelector: 'article, li, section', authorSelector: '', titleSelector: 'h1,h2,h3' },
+    generic: {
+      cardSelector: 'article, li, section', authorSelector: '',
+      titleSelector: 'h1,h2,h3', excerptSelector: 'p',
+    },
   };
+
+  // Cover candidates in preference order: what the browser actually loaded,
+  // then lazy-load attributes (src is often a data: placeholder until the
+  // card scrolls into view), srcset, video poster, CSS background.
+  function imageCandidates(card, anchor) {
+    const out = [];
+    const img = card && card.querySelector ? card.querySelector('img') : null;
+    if (img) {
+      out.push(img.currentSrc, img.getAttribute('data-src'),
+        img.getAttribute('data-original'), img.getAttribute('srcset'), img.src);
+    }
+    const video = card && card.querySelector ? card.querySelector('video[poster]') : null;
+    if (video) out.push(video.getAttribute('poster'));
+    for (const el of [anchor, card]) {
+      const bg = el && el.style && el.style.backgroundImage;
+      const m = bg && bg.match(/url\(["']?([^"')]+)["']?\)/);
+      if (m) out.push(m[1]);
+    }
+    return out.filter(Boolean);
+  }
 
   function textLines(el) {
     if (!el) return [];
@@ -58,16 +83,19 @@
       if (!Core.extractId(platform, href)) return; // only content links
       const card = cardOf(a, adapter);
       const img = card && card.querySelector ? card.querySelector('img') : null;
-      const titleEl = adapter.titleSelector && card && card.querySelector
-        ? card.querySelector(adapter.titleSelector) : null;
-      const authorEl = adapter.authorSelector && card && card.querySelector
-        ? card.querySelector(adapter.authorSelector) : null;
+      const pick = (sel) => {
+        const el = sel && card && card.querySelector ? card.querySelector(sel) : null;
+        return el ? (el.innerText || el.textContent || '').trim() : '';
+      };
       anchors.push({
         href,
         text: (a.innerText || a.textContent || '').trim(),
-        title: titleEl ? (titleEl.innerText || titleEl.textContent || '').trim() : '',
-        author: authorEl ? (authorEl.innerText || authorEl.textContent || '').trim() : '',
-        image: img ? (img.currentSrc || img.src || '') : '',
+        title: pick(adapter.titleSelector),
+        author: pick(adapter.authorSelector),
+        excerpt: pick(adapter.excerptSelector),
+        ariaLabel: (a.getAttribute && a.getAttribute('aria-label')) || '',
+        imageAlt: img ? (img.alt || '') : '',
+        imageCandidates: imageCandidates(card, a),
         lines: textLines(card),
       });
     });
@@ -109,9 +137,17 @@
     runState.cancelled = false;
     try {
       for (let round = 0; round <= opts.maxRounds; round++) {
-        for (const a of collectAnchors(platform)) {
-          if (seen.size >= opts.maxItems && !seen.has(a.href)) continue;
-          seen.set(a.href, a);
+        // Dedupe by content id (not raw href: token/query variants of the
+        // same note are one item), keeping the richest copy per item.
+        // The cap applies to unique items; already-seen items may still
+        // be refreshed with richer data from later rounds.
+        const fresh = Core.dedupeAnchors(collectAnchors(platform), platform, location.href);
+        for (const [key, a] of fresh) {
+          if (!seen.has(key) && seen.size >= opts.maxItems) continue;
+          const prev = seen.get(key);
+          if (!prev || Core.anchorRichness(a) >= Core.anchorRichness(prev)) {
+            seen.set(key, a);
+          }
         }
         reportProgress(seen.size, round, opts);
         decision = Core.collectStopDecision({

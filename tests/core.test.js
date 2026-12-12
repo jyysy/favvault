@@ -19,10 +19,11 @@ function anchorsFromFixture(file, cardMarker) {
   for (const chunk of chunks) {
     const img = (chunk.match(/<img src="([^"]+)"/) || [])[1] || '';
     const author = (chunk.match(/class="(?:name|UserLink-link)"[^>]*>([^<]+)</) || [])[1] || '';
+    const excerpt = (chunk.match(/<p>([^<]+)<\/p>/) || [])[1] || '';
     const lines = [...chunk.matchAll(/>([^<]{2,})</g)].map((m) => m[1].trim()).filter(Boolean);
     for (const m of chunk.matchAll(/<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g)) {
       const text = m[2].replace(/<[^>]+>/g, '').trim();
-      anchors.push({ href: m[1], text, title: text, author, image: img, lines });
+      anchors.push({ href: m[1], text, title: text, author, excerpt, image: img, lines });
     }
   }
   return anchors;
@@ -314,4 +315,81 @@ test('cardsFromAnchors: malformed anchor objects never crash', () => {
   assert.equal(ok2.image, 'https://example.com/ok.jpg');
   assert.ok(!ok2.title.includes('[object'), 'no [object Object] titles');
   assert.deepEqual(Core.cardsFromAnchors(null, 'zhihu', 'https://www.zhihu.com/', NOW), []);
+});
+
+// ---------- v0.3 (12-12): platform adapter polish ----------
+
+test('extractId/canonical: zhihu standalone answer, xiaohongshu discovery->explore', () => {
+  assert.equal(Core.extractId('zhihu', 'https://www.zhihu.com/answer/87654321'), '87654321');
+  assert.equal(Core.extractId('zhihu', 'https://www.zhihu.com/collection/123'), null,
+    'a collection itself is not collectable content');
+  assert.equal(Core.extractId('zhihu', 'https://www.zhihu.com/topic/123'), null);
+  assert.equal(
+    Core.canonicalUrl('xiaohongshu', 'https://www.xiaohongshu.com/discovery/item/abc123?xsec_token=t'),
+    'https://www.xiaohongshu.com/explore/abc123');
+  assert.equal(
+    Core.canonicalUrl('zhihu', 'https://www.zhihu.com/question/1/answer/2/'),
+    'https://www.zhihu.com/question/1/answer/2', 'trailing slash dropped');
+});
+
+test('pickTitle: explicit title beats longer excerpt-like link text; chrome filtered', () => {
+  assert.equal(Core.pickTitle({
+    title: '真正的标题', text: '这是一段比标题长得多的正文摘要文字，整卡可点时链接文本就是它',
+  }), '真正的标题');
+  assert.equal(Core.pickTitle({ title: '阅读全文', text: '备用标题' }), '备用标题');
+  assert.equal(Core.pickTitle({ ariaLabel: '无障碍标签标题', imageAlt: '笔记封面' }), '无障碍标签标题');
+  assert.equal(Core.pickTitle({ imageAlt: '笔记封面', lines: ['卡片里的标题行'] }), '卡片里的标题行');
+  assert.equal(Core.pickTitle({ title: '1.2万', lines: [] }), '（无标题）');
+});
+
+test('pickAuthor/pickExcerpt: date & chrome lines are not authors; excerpt cleaned', () => {
+  assert.equal(Core.pickAuthor({ author: '林小溪 关注' }, '标题'), '林小溪');
+  assert.equal(Core.pickAuthor({ lines: ['标题', '3天前', '老陈读书', '1.2万'] }, '标题'), '老陈读书');
+  assert.equal(Core.pickAuthor({ lines: ['标题', '昨天'] }, '标题'), '');
+  assert.equal(Core.pickExcerpt({ excerpt: '正文摘要…… 阅读全文' }, '标题', '作者'), '正文摘要……');
+  assert.equal(Core.pickExcerpt({ excerpt: '标题' }, '标题', '作者'), '',
+    'excerpt repeating the title is dropped');
+  const long = '这是一行足够长的正文内容，用来模拟知乎卡片里的回答摘要文字部分。';
+  assert.equal(Core.pickExcerpt({ lines: ['标题', '作者', long] }, '标题', '作者'), long);
+  assert.equal(Core.pickExcerpt({ lines: ['标题', '作者', '1.2万'] }, '标题', '作者'), '',
+    'xiaohongshu-style short lines yield no excerpt');
+});
+
+test('pickImageUrl: lazy-load candidates, srcset widest, protocol-relative', () => {
+  assert.equal(Core.pickImageUrl(['data:image/gif;base64,R0lGOD', '//pic.example.com/a.jpg']),
+    'https://pic.example.com/a.jpg');
+  assert.equal(Core.pickImageUrl(['', null, 'javascript:alert(1)', 'https://example.com/ok.jpg']),
+    'https://example.com/ok.jpg');
+  assert.equal(
+    Core.pickImageUrl(['https://example.com/s.jpg 200w, https://example.com/l.jpg 800w']),
+    'https://example.com/l.jpg', 'srcset picks widest');
+  assert.equal(Core.pickImageUrl([]), '');
+  assert.equal(Core.pickImageUrl('https://example.com/one.jpg'), 'https://example.com/one.jpg');
+  assert.deepEqual(Core.parseSrcset('a.jpg 1x, b.jpg 2x').map((e) => e.url), ['a.jpg', 'b.jpg']);
+});
+
+test('dedupeAnchors: token variants are one item, richest copy kept', () => {
+  const seen = Core.dedupeAnchors([
+    { href: 'https://www.xiaohongshu.com/explore/note1?xsec_token=aaa', text: '', lines: [] },
+    { href: 'https://www.xiaohongshu.com/explore/note1?xsec_token=bbb',
+      title: '完整标题', author: '作者', imageCandidates: ['https://example.com/c.jpg'], lines: ['完整标题'] },
+    { href: 'https://www.xiaohongshu.com/discovery/item/note1', text: '完整标题', lines: [] },
+    { href: 'https://www.xiaohongshu.com/user/profile/someone', text: '主页' },
+    { href: 'https://www.xiaohongshu.com/explore/note2', title: '第二条' },
+  ], 'xiaohongshu', 'https://www.xiaohongshu.com/user/profile/me?tab=fav');
+  assert.equal(seen.size, 2, 'three links to note1 count once (progress/cap accuracy)');
+  assert.equal(seen.get('xiaohongshu:note1').author, '作者', 'richest anchor wins');
+  // accumulating into an existing map across scroll rounds
+  Core.dedupeAnchors([{ href: '/explore/note3', title: '第三条' }],
+    'xiaohongshu', 'https://www.xiaohongshu.com/', seen);
+  assert.equal(seen.size, 3);
+});
+
+test('zhihu fixture excerpt now lands on the item (searchable/exportable)', () => {
+  const items = Core.cardsFromAnchors(
+    anchorsFromFixture('zhihu-favorites.html', 'List-item'),
+    'zhihu', 'https://www.zhihu.com/collections/mine', NOW);
+  const ans = items.find((i) => i.title.includes('学习写作'));
+  assert.ok(ans.excerpt.includes('写作不是天赋'), 'excerpt extracted, was always empty before');
+  assert.equal(Core.searchItems(items, '天赋', 'zhihu').length, 1, 'excerpt is searchable');
 });

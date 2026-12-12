@@ -37,6 +37,7 @@
       let m =
         path.match(/^\/question\/(\d+)\/answer\/(\d+)/) ||
         path.match(/^\/question\/(\d+)/) ||
+        path.match(/^\/answer\/(\d+)/) ||       // standalone answer link
         path.match(/^\/p\/(\d+)/) ||            // zhuanlan article (www.zhihu.com/p/…)
         path.match(/^\/pin\/(\d+)/) ||          // 想法
         path.match(/^\/zvideo\/(\d+)/);
@@ -57,7 +58,13 @@
     try {
       const u = new URL(url);
       // Drop tracking/query params; keep origin + path only.
-      return u.origin + u.pathname;
+      let path = u.pathname.replace(/\/+$/, '') || '/';
+      // Same Xiaohongshu note reachable via old /discovery/item/ and new
+      // /explore/ links; store one canonical form so exports don't split.
+      if (platform === 'xiaohongshu') {
+        path = path.replace(/^\/discovery\/item\//, '/explore/');
+      }
+      return u.origin + path;
     } catch {
       return url;
     }
@@ -71,10 +78,12 @@
   }
 
   // Only http(s) cover URLs are kept; anything else (empty, javascript:,
-  // relative junk, non-string) becomes '' so the viewer shows a placeholder.
+  // data: placeholders, relative junk, non-string) becomes '' so the viewer
+  // shows a placeholder. Protocol-relative //host/path is normalized.
   function cleanImageUrl(s) {
-    const v = cleanText(s);
+    let v = cleanText(s);
     if (!v) return '';
+    if (v.startsWith('//')) v = 'https:' + v;
     try {
       const u = new URL(v);
       return (u.protocol === 'http:' || u.protocol === 'https:') ? v : '';
@@ -83,16 +92,57 @@
     }
   }
 
-  // Heuristic title pick: first meaningful line that is not a like-count etc.
+  // Parse an <img srcset> value into [{url, width}] (width 0 when unknown).
+  function parseSrcset(srcset) {
+    if (typeof srcset !== 'string') return [];
+    return srcset.split(',').map((part) => {
+      const bits = part.trim().split(/\s+/).filter(Boolean);
+      if (!bits.length) return null;
+      const w = bits[1] && /^(\d+)w$/.test(bits[1]) ? Number(bits[1].slice(0, -1)) : 0;
+      const x = bits[1] && /^([\d.]+)x$/.test(bits[1]) ? Number(bits[1].slice(0, -1)) * 400 : 0;
+      return { url: bits[0], width: w || x };
+    }).filter(Boolean);
+  }
+
+  /*
+   * Pick the best cover from lazy-load candidates. Real cards often have a
+   * data: placeholder in src and the real image in data-src / srcset /
+   * currentSrc, so candidates are tried in order and srcset's widest wins.
+   * candidates: array of strings (url or srcset) — first usable http(s) wins,
+   * except a srcset contributes its widest entry.
+   */
+  function pickImageUrl(candidates) {
+    for (const c of Array.isArray(candidates) ? candidates : [candidates]) {
+      if (typeof c !== 'string' || !c.trim()) continue;
+      if (/\s\d+w\b|\s[\d.]+x\b/.test(c) && c.includes(',')) {
+        const entries = parseSrcset(c)
+          .map((e) => ({ ...e, url: cleanImageUrl(e.url) }))
+          .filter((e) => e.url)
+          .sort((a, b) => b.width - a.width);
+        if (entries.length) return entries[0].url;
+        continue;
+      }
+      const v = cleanImageUrl(c);
+      if (v) return v;
+    }
+    return '';
+  }
+
+  // Card chrome that must never become a title/author.
+  const CHROME_RE = /^(阅读全文|展开阅读|查看全文|赞同|反对|评论|收藏|分享|关注|已关注|点赞|喜欢|转发|更多|\.\.\.|…)$/;
+  const COUNT_RE = /^\d+(\.\d+)?[万wWkK]?$/;
+  const DATE_RE = /^(\d+\s*(分钟|小时|天|周|个月|年)前|昨天|前天|刚刚|\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2})$/;
+
+  // Heuristic title pick. The adapter's explicit title element wins over
+  // link text (a whole-card link's text is often the excerpt, longer than
+  // the real title); aria-label / image alt are fallbacks, then card lines.
   function pickTitle(anchor) {
     anchor = anchor && typeof anchor === 'object' ? anchor : {};
-    const usable = (t) => t && t.length >= 2 && !/^\d+(\.\d+)?[万wWkK]?$/.test(t);
-    // Explicit title / link text wins; card text lines are only a fallback
-    // (they often contain excerpts longer than the real title).
-    const direct = [cleanText(anchor.title), cleanText(anchor.text)].filter(usable);
-    if (direct.length) {
-      direct.sort((a, b) => b.length - a.length);
-      return direct[0].slice(0, 200);
+    const usable = (t) => t && t.length >= 2 && !COUNT_RE.test(t) && !CHROME_RE.test(t) &&
+      !/^(笔记封面|封面|图片|image|cover)$/i.test(t);
+    for (const field of ['title', 'text', 'ariaLabel', 'imageAlt']) {
+      const t = cleanText(anchor[field]);
+      if (usable(t)) return t.slice(0, 200);
     }
     const lines = (Array.isArray(anchor.lines) ? anchor.lines : []).map(cleanText).filter(usable);
     lines.sort((a, b) => b.length - a.length);
@@ -101,14 +151,32 @@
 
   function pickAuthor(anchor, title) {
     anchor = anchor && typeof anchor === 'object' ? anchor : {};
-    if (cleanText(anchor.author)) return cleanText(anchor.author).slice(0, 60);
+    const explicit = cleanText(anchor.author)
+      .replace(/\s*(关注|已关注)$/, '').trim();
+    if (explicit && !CHROME_RE.test(explicit)) return explicit.slice(0, 60);
     const lines = (Array.isArray(anchor.lines) ? anchor.lines : []).map(cleanText).filter(Boolean);
-    // Author is often a short line that is neither the title nor a number.
+    // Author is often a short line that is neither the title nor chrome,
+    // a count, or a date stamp.
     const cand = lines.find(
       (t) => t !== title && t.length >= 1 && t.length <= 30 &&
-        !/^\d+(\.\d+)?[万wWkK]?$/.test(t) && !/^(赞|评论|收藏|分享)$/.test(t)
+        !COUNT_RE.test(t) && !CHROME_RE.test(t) && !DATE_RE.test(t)
     );
     return cand || '';
+  }
+
+  // Excerpt: adapter-provided text first (trailing 阅读全文 stripped, a
+  // repeat of the title dropped); otherwise the longest card line that is
+  // clearly body text (>30 chars, not title/author) — Zhihu cards carry
+  // the answer excerpt as such a line, Xiaohongshu cards usually don't.
+  function pickExcerpt(anchor, title, author) {
+    anchor = anchor && typeof anchor === 'object' ? anchor : {};
+    let ex = cleanText(anchor.excerpt)
+      .replace(/\s*(阅读全文|展开阅读|查看全文)\s*$/, '').trim();
+    if (ex && ex !== title) return ex.slice(0, 500);
+    const lines = (Array.isArray(anchor.lines) ? anchor.lines : []).map(cleanText)
+      .filter((t) => t.length > 30 && t !== title && t !== author && !CHROME_RE.test(t));
+    lines.sort((a, b) => b.length - a.length);
+    return (lines[0] || '').slice(0, 500);
   }
 
   /*
@@ -126,15 +194,16 @@
       if (!id) continue;
       const key = platform + ':' + id;
       const title = pickTitle(a);
+      const author = pickAuthor(a, title);
       const item = {
         key,
         platform,
         id,
         url: canonicalUrl(platform, abs),
         title,
-        author: pickAuthor(a, title),
-        image: cleanImageUrl(a.image),
-        excerpt: cleanText(a.excerpt || '').slice(0, 500),
+        author,
+        image: pickImageUrl(a.imageCandidates || a.image),
+        excerpt: pickExcerpt(a, title, author),
         firstSeenAt: ts,
         lastSeenAt: ts,
         possiblyDeleted: false,
@@ -149,6 +218,38 @@
   function score(item) {
     return (item.title ? item.title.length : 0) +
       (item.image ? 20 : 0) + (item.author ? 10 : 0) + (item.excerpt ? 10 : 0);
+  }
+
+  // How much usable data a raw anchor carries; used to keep the richest
+  // copy when the same content is seen again in a later scroll round
+  // (lazy-loaded cover/author may only appear after scrolling).
+  function anchorRichness(a) {
+    if (!a || typeof a !== 'object') return 0;
+    return (cleanText(a.title) ? 4 : 0) + (cleanText(a.text) ? 2 : 0) +
+      (cleanText(a.author) ? 2 : 0) + (cleanText(a.excerpt) ? 2 : 0) +
+      (pickImageUrl(a.imageCandidates || a.image) ? 3 : 0) +
+      Math.min(3, (Array.isArray(a.lines) ? a.lines : []).filter((l) => cleanText(l)).length);
+  }
+
+  /*
+   * Dedupe raw anchors by content identity (platform + id), not raw href:
+   * the same note linked with different xsec_token / query params is one
+   * item, so progress counts and the single-run cap stay accurate.
+   * Returns a Map key -> richest anchor seen for that key.
+   */
+  function dedupeAnchors(anchors, platform, pageUrl, into) {
+    const seen = into instanceof Map ? into : new Map();
+    for (const a of anchors || []) {
+      if (!a || !a.href) continue;
+      let abs;
+      try { abs = new URL(a.href, pageUrl).href; } catch { continue; }
+      const id = extractId(platform, abs);
+      if (!id) continue;
+      const key = platform + ':' + id;
+      const prev = seen.get(key);
+      if (!prev || anchorRichness(a) >= anchorRichness(prev)) seen.set(key, a);
+    }
+    return seen;
   }
 
   /*
@@ -440,7 +541,9 @@
 
   const api = {
     detectPlatform, PLATFORM_LABEL, extractId, canonicalUrl, cleanText,
-    cardsFromAnchors, mergeItems, searchItems, filterItems, sortItems,
+    cardsFromAnchors, dedupeAnchors, anchorRichness, pickTitle, pickAuthor,
+    pickExcerpt, parseSrcset, pickImageUrl,
+    mergeItems, searchItems, filterItems, sortItems,
     coverState, cleanImageUrl, COLLECT_DEFAULTS, normalizeCollectOptions,
     randomDelayMs, collectStopDecision, sanitizeFilename,
     itemToMarkdown, itemsToMarkdownFiles, itemsToJson, crc32, createZip,
