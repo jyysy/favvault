@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<!-- Simulated real Zhihu collection page (2026-12-14 device test structure):
+     ContentItem-title / ContentItem-meta are sub-elements of the card;
+     the author badge/avatar links point at a /question/ URL and must not
+     be collected as favorites. data-zone marks where content.js zone
+     detection would place each anchor. -->
+<html><body>
+<nav><a href="/">首页</a><a href="/people/me">我的主页</a></nav>
+<div class="List">
+  <div class="List-item">
+    <div class="ContentItem AnswerItem">
+      <h2 class="ContentItem-title">
+        <a data-zone="title" href="/question/1001/answer/2001">如何评价某种学习方法？</a>
+      </h2>
+      <div class="ContentItem-meta">
+        <div class="AuthorInfo">
+          <a data-zone="author" class="UserLink" href="/question/48510028"><img class="Avatar" src="https://example.com/avatar1.jpg" alt="上善若水"></a>
+          <span class="AuthorInfo-name"><a data-zone="author" class="UserLink-link" href="/people/shanshui">上善若水</a></span>
+          <a data-zone="author" class="AuthorInfo-badge" href="/question/48510028">北京邮电大学 工学硕士</a>
+        </div>
+      </div>
+      <div class="RichContent"><div class="RichContent-inner"><p>先说结论，这种方法的核心是把大目标拆小，每天只推进一点点，长期复利非常可观……</p></div></div>
+    </div>
+  </div>
+  <div class="List-item">
+    <div class="ContentItem AnswerItem">
+      <h2 class="ContentItem-title">
+        <a data-zone="title" href="/question/1002/answer/2002">程序员如何保持长期学习？</a>
+      </h2>
+      <div class="ContentItem-meta">
+        <div class="AuthorInfo">
+          <span class="AuthorInfo-name"><a data-zone="author" class="UserLink-link" href="/people/chengxuguo">程序锅</a></span>
+        </div>
+      </div>
+      <div class="RichContent"><div class="RichContent-inner"><p>我自己的做法是每周留半天给新技术，不求精通，先跑通一个最小例子再说……</p></div></div>
+    </div>
+  </div>
+  <div class="List-item">
+    <div class="ContentItem">
+      <h2 class="ContentItem-title">
+        <a data-zone="title" href="/question/3003">有哪些值得长期坚持的小习惯？</a>
+      </h2>
+    </div>
+  </div>
+</div>
+</body></html>

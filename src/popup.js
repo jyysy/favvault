@@ -55,7 +55,9 @@
       });
       if (!resp || !resp.ok) throw new Error((resp && resp.error) || '备份失败');
       const r = resp.result;
-      let msg = (r.cancelled ? '已停止采集，已保存：' : '备份完成：') +
+      let msg = (r.cancelled ? '已停止采集，已保存：'
+        : r.scanComplete ? '备份完成（已采完整个收藏页）：'
+        : '已保存（还没采完）：') +
         '本页找到 ' + r.found + ' 条，新增 ' + r.added +
         ' 条，本地共 ' + r.total + ' 条。';
       if (r.flagged) msg += ' 其中 ' + r.flagged + ' 条在平台上可能已被删除，本地已保留并标记。';

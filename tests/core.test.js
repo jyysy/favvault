@@ -17,13 +17,23 @@ function anchorsFromFixture(file, cardMarker) {
     anchors.push({ href: m[1], text: m[2], lines: [m[2]] });
   }
   for (const chunk of chunks) {
-    const img = (chunk.match(/<img src="([^"]+)"/) || [])[1] || '';
+    // coverImage() in content.js skips author avatars; mirror that here
+    const img = ([...chunk.matchAll(/<img([^>]*)src="([^"]+)"/g)]
+      .find((m) => !/Avatar|avatar/.test(m[1])) || [])[2] || '';
     const author = (chunk.match(/class="(?:name|UserLink-link)"[^>]*>([^<]+)</) || [])[1] || '';
     const excerpt = (chunk.match(/<p>([^<]+)<\/p>/) || [])[1] || '';
     const lines = [...chunk.matchAll(/>([^<]{2,})</g)].map((m) => m[1].trim()).filter(Boolean);
-    for (const m of chunk.matchAll(/<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g)) {
-      const text = m[2].replace(/<[^>]+>/g, '').trim();
-      anchors.push({ href: m[1], text, title: text, author, excerpt, image: img, lines });
+    for (const m of chunk.matchAll(/<a([^>]*)href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g)) {
+      const text = m[3].replace(/<[^>]+>/g, '').trim();
+      // data-zone simulates content.js anchorZones() on a real page
+      const zone = (m[1].match(/data-zone="(\w+)"/) || [])[1];
+      const zones = zone ? {
+        inAuthorZone: zone === 'author',
+        inMetaZone: zone === 'meta',
+        inTitleZone: zone === 'title',
+        hasImage: /<img/.test(m[3]),
+      } : undefined;
+      anchors.push({ href: m[2], text, title: text, author, excerpt, image: img, lines, zones });
     }
   }
   return anchors;
@@ -210,9 +220,18 @@ test('collectStopDecision: cancelled / limit / complete / max-rounds', () => {
   assert.deepEqual(
     Core.collectStopDecision({ collectedCount: 500, maxItems: 500 }),
     { stop: true, reason: 'limit', scanComplete: false });
-  // page genuinely exhausted = the only complete scan
+  // page genuinely exhausted = the only complete scan; 2 stable rounds
+  // (the old threshold) is NOT enough — virtual lists batch-load slower
+  assert.equal(Core.collectStopDecision(
+    { collectedCount: 42, stableRounds: 2, stableMs: 3000 }).stop, false);
+  assert.equal(Core.collectStopDecision(
+    { collectedCount: 42, stableRounds: 4, stableMs: 1000 }).stop, false,
+    'stable rounds without enough elapsed time is not complete');
   assert.deepEqual(
-    Core.collectStopDecision({ collectedCount: 42, stableRounds: 2 }),
+    Core.collectStopDecision({ collectedCount: 42, stableRounds: 4, stableMs: 6000 }),
+    { stop: true, reason: 'complete', scanComplete: true });
+  assert.deepEqual(
+    Core.collectStopDecision({ collectedCount: 42, scanStable: true }),
     { stop: true, reason: 'complete', scanComplete: true });
   assert.deepEqual(
     Core.collectStopDecision({ collectedCount: 42, round: 60, maxRounds: 60 }),
@@ -567,4 +586,154 @@ test('exportFilename: dated, filtered subset labelled', () => {
     'favvault-2026-12-14-筛选结果.json');
   assert.equal(Core.sanitizeFilename('标题...   '), '标题',
     'trailing dots/spaces stripped for Windows');
+});
+
+// ---------- v0.6: real-device smoke-test fixes (2026-12-14) ----------
+
+test('isCardClassNames: exact card tokens only, never *-title/*-meta (P1-1)', () => {
+  assert.equal(Core.isCardClassNames('zhihu', 'ContentItem AnswerItem'), true);
+  assert.equal(Core.isCardClassNames('zhihu', ['List-item']), true);
+  assert.equal(Core.isCardClassNames('zhihu', 'ContentItem-title'), false,
+    'title sub-element is not the card (author/excerpt live outside it)');
+  assert.equal(Core.isCardClassNames('zhihu', 'ContentItem-meta'), false);
+  assert.equal(Core.isCardClassNames('xiaohongshu', 'note-item'), true);
+  assert.equal(Core.isCardClassNames('xiaohongshu', 'note-item-title'), false);
+  assert.equal(Core.isCardClassNames('zhihu', ''), false);
+  assert.equal(Core.isCardClassNames('zhihu', null), false);
+});
+
+test('content.js: no substring card selectors, scrolls to top first (P1-1/P1-3)', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'content.js'), 'utf8');
+  assert.ok(!/cardSelector:[^\n]*\[class\*=/.test(src),
+    'substring card selector caused author/excerpt loss');
+  assert.match(src, /cardSelector: 'div\.ContentItem/);
+  assert.match(src, /window\.scrollTo\(0, 0\)/, 'collection starts from the top');
+  assert.match(src, /updateScanStability/, 'stability-gated completion');
+  assert.match(src, /AuthorInfo/, 'author-zone exclusion present');
+});
+
+test('zhihu real fixture: authors + excerpts kept, badge question link dropped (P1-1/P1-2)', () => {
+  const anchors = anchorsFromFixture('zhihu-real.html', 'List-item');
+  const items = Core.cardsFromAnchors(anchors, 'zhihu',
+    'https://www.zhihu.com/collections/mine', NOW);
+  assert.equal(items.length, 3,
+    '2 answers + 1 question; author badge /question/48510028 not collected');
+  const a1 = items.find((i) => i.id === '1001-2001');
+  assert.equal(a1.author, '上善若水', 'author read from whole card, not title element');
+  assert.ok(a1.excerpt.includes('拆小'), 'excerpt kept');
+  assert.notEqual(a1.image, 'https://example.com/avatar1.jpg', 'avatar is not the cover');
+  const a2 = items.find((i) => i.id === '1002-2002');
+  assert.equal(a2.author, '程序锅');
+  assert.ok(a2.excerpt.includes('最小例子'));
+  const q = items.find((i) => i.id === '3003');
+  assert.ok(q && q.title.includes('小习惯'),
+    'genuine question favorite (title-zone link) still collected');
+  assert.ok(!items.some((i) => i.title.includes('北京邮电大学')),
+    'author badge text never becomes a favorite');
+});
+
+test('shouldCollectAnchor: zone rules per platform (P1-2)', () => {
+  const badge = 'https://www.zhihu.com/question/48510028';
+  assert.equal(Core.shouldCollectAnchor('zhihu', badge,
+    { inAuthorZone: true, inTitleZone: false }), false);
+  assert.equal(Core.shouldCollectAnchor('zhihu', badge,
+    { inMetaZone: true, inTitleZone: false }), false);
+  assert.equal(Core.shouldCollectAnchor('zhihu',
+    'https://www.zhihu.com/question/3003', { inTitleZone: true }), true,
+    'question favorite from title zone kept');
+  assert.equal(Core.shouldCollectAnchor('zhihu',
+    'https://www.zhihu.com/question/3003', { inTitleZone: false, hasImage: true }), false,
+    'bare question link outside title zone dropped even with image');
+  assert.equal(Core.shouldCollectAnchor('zhihu',
+    'https://www.zhihu.com/question/1/answer/2', { inTitleZone: true }), true);
+  assert.equal(Core.shouldCollectAnchor('zhihu',
+    'https://www.zhihu.com/question/1/answer/2', { hasImage: true }), true,
+    'cover-image answer link kept');
+  assert.equal(Core.shouldCollectAnchor('zhihu',
+    'https://www.zhihu.com/question/1/answer/2', {}), false,
+    'answer mention inside excerpt (no title/cover) dropped');
+  assert.equal(Core.shouldCollectAnchor('xiaohongshu',
+    'https://www.xiaohongshu.com/explore/abc', { inAuthorZone: true }), false);
+  assert.equal(Core.shouldCollectAnchor('xiaohongshu',
+    'https://www.xiaohongshu.com/explore/abc', {}), true);
+  assert.equal(Core.shouldCollectAnchor('zhihu', badge, undefined), true,
+    'no zone info keeps legacy behavior');
+  // dedupe path enforces the same rule (progress/cap counts stay clean)
+  const seen = Core.dedupeAnchors([
+    { href: badge, text: '北京邮电大学 工学硕士', zones: { inAuthorZone: true } },
+    { href: 'https://www.zhihu.com/question/3003', text: '小习惯',
+      zones: { inTitleZone: true } },
+  ], 'zhihu', 'https://www.zhihu.com/collections/mine');
+  assert.equal(seen.size, 1);
+});
+
+test('updateScanStability: batch-loading virtual list never fakes complete (P1-3)', () => {
+  const obs = (over) => ({ height: 10000, count: 94, atBottom: true,
+    loading: false, endMarker: false, elapsedMs: 1400, ...over });
+  let s = Core.updateScanStability(null, obs());
+  assert.equal(s.complete, false);
+  s = Core.updateScanStability(s, obs());
+  s = Core.updateScanStability(s, obs());
+  assert.equal(s.stableRounds, 2);
+  assert.equal(s.complete, false,
+    'old rule completed here at 94 items; real total was 355+');
+  // next batch arrives: count jumps while height stays (virtual recycling)
+  s = Core.updateScanStability(s, obs({ count: 154 }));
+  assert.equal(s.stableRounds, 0, 'count growth resets stability');
+  // height grows before items render: also resets
+  s = Core.updateScanStability(s, obs({ count: 154 }));
+  s = Core.updateScanStability(s, obs({ count: 154, height: 14000 }));
+  assert.equal(s.stableRounds, 0, 'height growth resets stability');
+  // loading indicator visible: resets even if nothing else changed
+  s = Core.updateScanStability(s, obs({ count: 154, height: 14000 }));
+  s = Core.updateScanStability(s, obs({ count: 154, height: 14000, loading: true }));
+  assert.equal(s.stableRounds, 0, 'loading indicator resets stability');
+  // not at bottom: never stable
+  s = Core.updateScanStability(s, obs({ count: 154, height: 14000, atBottom: false }));
+  assert.equal(s.stableRounds, 0);
+  // genuinely exhausted: 4 stable observations spanning >= 5s completes
+  for (let i = 0; i < 4; i++) {
+    s = Core.updateScanStability(s, obs({ count: 355, height: 20000, elapsedMs: 1400 }));
+  }
+  assert.equal(s.stableRounds, 3, 'first observation at new height/count is the baseline');
+  assert.equal(s.complete, false);
+  s = Core.updateScanStability(s, obs({ count: 355, height: 20000, elapsedMs: 1400 }));
+  assert.equal(s.complete, true, 'normal bottom still completes (~5-8s of stability)');
+});
+
+test('updateScanStability: end marker shortens, short page completes (P1-3)', () => {
+  const obs = (over) => ({ height: 2000, count: 12, atBottom: true,
+    loading: false, endMarker: true, elapsedMs: 1200, ...over });
+  let s = Core.updateScanStability(null, obs());
+  s = Core.updateScanStability(s, obs());
+  assert.equal(s.complete, false, 'one stable observation is not enough');
+  s = Core.updateScanStability(s, obs());
+  assert.equal(s.complete, true, '没有更多 marker + 2 stable obs / >=2s completes');
+  // without marker, fast observations still need the full time window
+  let t = Core.updateScanStability(null, obs({ endMarker: false, elapsedMs: 300 }));
+  for (let i = 0; i < 5; i++) {
+    t = Core.updateScanStability(t, obs({ endMarker: false, elapsedMs: 300 }));
+  }
+  assert.ok(t.stableRounds >= 4);
+  assert.equal(t.complete, false, 'rounds alone without elapsed time do not complete');
+});
+
+test('pickTitle: author name is not a title when other text exists (P3-1)', () => {
+  assert.equal(Core.pickTitle({
+    title: '姜墨颜', text: '姜墨颜', author: '姜墨颜',
+    lines: ['姜墨颜', '真正的笔记标题在这里', '1.2万'],
+  }), '真正的笔记标题在这里');
+  assert.equal(Core.pickTitle({
+    title: '姜墨颜', author: '姜墨颜', lines: ['姜墨颜'],
+  }), '姜墨颜', 'nothing else available: keep, do not blank the title');
+  assert.equal(Core.pickTitle({
+    title: '正常标题', author: '姜墨颜', lines: ['姜墨颜', '正常标题'],
+  }), '正常标题', 'real title unaffected');
+  const items = Core.cardsFromAnchors([{
+    href: 'https://www.xiaohongshu.com/explore/note9',
+    title: '姜墨颜', text: '姜墨颜', author: '姜墨颜',
+    lines: ['姜墨颜', '盐湖边的日落太美了', '328'],
+  }], 'xiaohongshu', 'https://www.xiaohongshu.com/user/profile/me?tab=fav', NOW);
+  assert.equal(items[0].title, '盐湖边的日落太美了');
+  assert.equal(items[0].author, '姜墨颜');
 });

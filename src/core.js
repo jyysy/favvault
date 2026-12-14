@@ -70,6 +70,44 @@
     }
   }
 
+  /*
+   * Is this element's class list a whole favorite card (not a sub-element)?
+   * Real-device P1: a substring selector like [class*="ContentItem"] also
+   * matches .ContentItem-title / .ContentItem-meta, so closest() stopped at
+   * the title element and author/excerpt (siblings under the real card)
+   * were lost. Exact class tokens only: "ContentItem" yes,
+   * "ContentItem-title" no.
+   */
+  function isCardClassNames(platform, classNames) {
+    const tokens = (Array.isArray(classNames) ? classNames
+      : String(classNames == null ? '' : classNames).split(/\s+/)).filter(Boolean);
+    if (platform === 'zhihu') return tokens.includes('ContentItem') || tokens.includes('List-item');
+    if (platform === 'xiaohongshu') return tokens.includes('note-item');
+    return false;
+  }
+
+  /*
+   * Should this anchor be collected as a favorite?
+   * zones = where the anchor sits inside its card, as detected by the
+   * content script: { inAuthorZone, inMetaZone, inTitleZone, hasImage }.
+   * Real-device P1: a Zhihu author's badge/avatar link can point at a
+   * /question/<id> URL, so author/meta-zone links are never content, and a
+   * bare question link only counts from the card's title zone (a favorited
+   * question's own link lives there). Answer/article links must come from
+   * the title zone or a cover image, not from mentions inside the excerpt.
+   * Anchors without zone info (older callers/tests) keep the old behavior.
+   */
+  function shouldCollectAnchor(platform, url, zones) {
+    if (!extractId(platform, url)) return false;
+    if (!zones || typeof zones !== 'object') return true;
+    if (zones.inAuthorZone || zones.inMetaZone) return false;
+    if (platform !== 'zhihu') return true;
+    let path = '';
+    try { path = new URL(url).pathname; } catch { return false; }
+    if (/^\/question\/\d+\/?$/.test(path)) return !!zones.inTitleZone;
+    return !!(zones.inTitleZone || zones.hasImage);
+  }
+
   function cleanText(s) {
     // Cards on real pages can have missing / non-string fields; never crash
     // and never render "[object Object]" into a title or author.
@@ -136,15 +174,27 @@
   // Heuristic title pick. The adapter's explicit title element wins over
   // link text (a whole-card link's text is often the excerpt, longer than
   // the real title); aria-label / image alt are fallbacks, then card lines.
+  // A candidate equal to the author name is almost always the author line
+  // leaking into the title slot (real-device P3: notes titled with the
+  // author's own name), so other candidates/lines win first; the author
+  // name is only kept when nothing else exists.
   function pickTitle(anchor) {
     anchor = anchor && typeof anchor === 'object' ? anchor : {};
+    const author = cleanText(anchor.author).replace(/\s*(关注|已关注)$/, '').trim();
     const usable = (t) => t && t.length >= 2 && !COUNT_RE.test(t) && !CHROME_RE.test(t) &&
       !/^(笔记封面|封面|图片|image|cover)$/i.test(t);
+    let authorFallback = '';
     for (const field of ['title', 'text', 'ariaLabel', 'imageAlt']) {
       const t = cleanText(anchor[field]);
-      if (usable(t)) return t.slice(0, 200);
+      if (!usable(t)) continue;
+      if (author && t === author) { authorFallback = authorFallback || t; continue; }
+      return t.slice(0, 200);
     }
     const lines = (Array.isArray(anchor.lines) ? anchor.lines : []).map(cleanText).filter(usable);
+    const nonAuthor = lines.filter((t) => t !== author);
+    nonAuthor.sort((a, b) => b.length - a.length);
+    if (nonAuthor[0]) return nonAuthor[0].slice(0, 200);
+    if (authorFallback) return authorFallback.slice(0, 200);
     lines.sort((a, b) => b.length - a.length);
     return (lines[0] || '（无标题）').slice(0, 200);
   }
@@ -192,6 +242,7 @@
       try { abs = new URL(a.href, pageUrl).href; } catch { continue; }
       const id = extractId(platform, abs);
       if (!id) continue;
+      if (!shouldCollectAnchor(platform, abs, a.zones)) continue;
       const key = platform + ':' + id;
       const title = pickTitle(a);
       const author = pickAuthor(a, title);
@@ -245,6 +296,7 @@
       try { abs = new URL(a.href, pageUrl).href; } catch { continue; }
       const id = extractId(platform, abs);
       if (!id) continue;
+      if (!shouldCollectAnchor(platform, abs, a.zones)) continue;
       const key = platform + ':' + id;
       const prev = seen.get(key);
       if (!prev || anchorRichness(a) >= anchorRichness(prev)) seen.set(key, a);
@@ -561,9 +613,18 @@
   // ---------- collection pacing (anti rate-limit) ----------
   const COLLECT_DEFAULTS = {
     maxItems: 500,     // single-run cap; user can pick a smaller/larger one
-    maxRounds: 60,     // scroll rounds cap
+    maxRounds: 240,    // scroll rounds cap (355 real favorites need ~70)
     minDelayMs: 900,   // randomized pause between scrolls …
     maxDelayMs: 1900,  // … so scrolling does not look like a fixed metronome
+    // A scan is only "complete" after the page bottom, height AND item
+    // count all stay unchanged for this many consecutive observations
+    // spanning at least this long. Real-device P1: 2 stable rounds was
+    // enough for a virtual list that was still batch-loading, producing a
+    // false complete scan at 94 of 355+ favorites — and a false complete
+    // scan flags unseen items as possiblyDeleted. Err partial, never fake
+    // complete; a genuinely exhausted page still finishes in ~5-8s.
+    stableRoundsRequired: 4,
+    stableMsRequired: 5000,
   };
 
   function clampInt(v, lo, hi, fallback) {
@@ -579,9 +640,13 @@
       clampInt(o.maxDelayMs, 300, 15000, COLLECT_DEFAULTS.maxDelayMs));
     return {
       maxItems: clampInt(o.maxItems, 1, 5000, COLLECT_DEFAULTS.maxItems),
-      maxRounds: clampInt(o.maxRounds, 1, 300, COLLECT_DEFAULTS.maxRounds),
+      maxRounds: clampInt(o.maxRounds, 1, 600, COLLECT_DEFAULTS.maxRounds),
       minDelayMs,
       maxDelayMs,
+      stableRoundsRequired: clampInt(o.stableRoundsRequired, 2, 20,
+        COLLECT_DEFAULTS.stableRoundsRequired),
+      stableMsRequired: clampInt(o.stableMsRequired, 0, 60000,
+        COLLECT_DEFAULTS.stableMsRequired),
     };
   }
 
@@ -594,10 +659,43 @@
   }
 
   /*
+   * Track whether a scrolling page has genuinely run out of content.
+   * Feed one observation per collect round:
+   *   obs = { height, count, atBottom, loading, endMarker, elapsedMs }
+   * (elapsedMs = time since the previous observation).
+   * Stability requires atBottom, no loading indicator, and BOTH page
+   * height and collected count unchanged — a virtual list can keep the
+   * height fixed while batches still arrive (count grows), or grow the
+   * height before items render (count lags); either change resets the
+   * clock. Complete needs stableRoundsRequired consecutive stable
+   * observations spanning stableMsRequired; a platform "没有更多" end
+   * marker shortens that to 2 observations / 2s. Anything else is not
+   * complete, however long it takes.
+   */
+  function updateScanStability(prev, obs, opts) {
+    const o = normalizeCollectOptions(opts);
+    const p = prev && typeof prev === 'object' ? prev : null;
+    const b = obs && typeof obs === 'object' ? obs : {};
+    const height = Number(b.height) || 0;
+    const count = Number(b.count) || 0;
+    const elapsed = Math.max(0, Number(b.elapsedMs) || 0);
+    let stableRounds = 0;
+    let stableMs = 0;
+    if (p && b.atBottom && !b.loading && height === p.height && count === p.count) {
+      stableRounds = (p.stableRounds || 0) + 1;
+      stableMs = (p.stableMs || 0) + elapsed;
+    }
+    const complete = b.endMarker
+      ? stableRounds >= 2 && stableMs >= 2000
+      : stableRounds >= o.stableRoundsRequired && stableMs >= o.stableMsRequired;
+    return { height, count, stableRounds, stableMs, complete: !!complete };
+  }
+
+  /*
    * Decide whether a collection run should stop, and why.
    * scanComplete is only true when the page genuinely ran out of content
-   * ('complete'); user stop / cap / round limit are partial scans and must
-   * never trigger possiblyDeleted flagging downstream.
+   * ('complete', per updateScanStability); user stop / cap / round limit
+   * are partial scans and must never trigger possiblyDeleted flagging.
    */
   function collectStopDecision(state) {
     const s = state && typeof state === 'object' ? state : {};
@@ -606,7 +704,9 @@
     if ((s.collectedCount || 0) >= o.maxItems) {
       return { stop: true, reason: 'limit', scanComplete: false };
     }
-    if ((s.stableRounds || 0) >= 2) {
+    if (s.scanStable === true ||
+        ((s.stableRounds || 0) >= o.stableRoundsRequired &&
+         (s.stableMs == null || s.stableMs >= o.stableMsRequired))) {
       return { stop: true, reason: 'complete', scanComplete: true };
     }
     if ((s.round || 0) >= o.maxRounds) {
@@ -826,12 +926,13 @@
 
   const api = {
     detectPlatform, PLATFORM_LABEL, extractId, canonicalUrl, cleanText,
+    isCardClassNames, shouldCollectAnchor,
     cardsFromAnchors, dedupeAnchors, anchorRichness, pickTitle, pickAuthor,
     pickExcerpt, parseSrcset, pickImageUrl,
     mergeItems, normalizeItem, searchItems, filterItems, sortItems,
     parseQuery, relevanceScore, highlightSegments, paginate, facetCounts,
     coverState, cleanImageUrl, COLLECT_DEFAULTS, normalizeCollectOptions,
-    randomDelayMs, collectStopDecision, sanitizeFilename,
+    randomDelayMs, collectStopDecision, updateScanStability, sanitizeFilename,
     itemToMarkdown, itemsToMarkdownFiles, itemsToJson, parseImportJson,
     exportFilename, crc32, createZip,
   };
