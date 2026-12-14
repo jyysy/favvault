@@ -97,7 +97,8 @@ test('mergeItems: incremental backup only adds new, keeps firstSeenAt', () => {
   const r2 = Core.mergeItems(r1.items, second,
     { platform: 'xiaohongshu', scanComplete: true, now: '2026-12-12T00:00:00.000Z' });
   assert.equal(r2.added, 1);
-  assert.equal(r2.updated, 2);
+  assert.equal(r2.seen, 3);
+  assert.equal(r2.updated, 0, 'unchanged re-scan is seen, not updated');
   assert.equal(r2.total, 3);
   const old = r2.items.find((i) => i.title.includes('盐湖'));
   assert.equal(old.firstSeenAt, NOW, 'firstSeenAt preserved');
@@ -146,7 +147,7 @@ test('markdown export: per-item files, platform folders, deduped filenames', () 
   assert.ok(files[0].name.endsWith('.md'));
   assert.notEqual(files[0].name, files[2].name, 'duplicate titles get distinct filenames');
   assert.match(files[0].content, /# .+/);
-  assert.match(files[0].content, /原链接：https:\/\/www\.xiaohongshu\.com\//);
+  assert.match(files[0].content, /原链接：<https:\/\/www\.xiaohongshu\.com\//);
 });
 
 test('zip export: produces a valid zip container', () => {
@@ -392,4 +393,178 @@ test('zhihu fixture excerpt now lands on the item (searchable/exportable)', () =
   const ans = items.find((i) => i.title.includes('学习写作'));
   assert.ok(ans.excerpt.includes('写作不是天赋'), 'excerpt extracted, was always empty before');
   assert.equal(Core.searchItems(items, '天赋', 'zhihu').length, 1, 'excerpt is searchable');
+});
+
+const VIEWER_ITEMS = [
+  { key: 'x:1', platform: 'xiaohongshu', id: '1', title: '手冲咖啡入门', author: '小明',
+    excerpt: '水温九十二度', url: 'https://www.xiaohongshu.com/explore/1',
+    firstSeenAt: '2026-12-01T00:00:00Z', lastSeenAt: '2026-12-01T00:00:00Z' },
+  { key: 'z:2', platform: 'zhihu', id: '2', title: '咖啡与睡眠', author: '小红',
+    excerpt: '手冲 咖啡 分开写', url: 'https://www.zhihu.com/question/2',
+    firstSeenAt: '2026-12-03T00:00:00Z', lastSeenAt: '2026-12-03T00:00:00Z',
+    possiblyDeleted: true },
+  { key: 'z:3', platform: 'zhihu', id: '3', title: '猫的日常', author: '小明',
+    excerpt: '广告合作请私信', url: 'https://www.zhihu.com/question/3',
+    firstSeenAt: '2026-12-02T00:00:00Z', lastSeenAt: '2026-12-02T00:00:00Z' },
+];
+
+test('parseQuery/search: quoted phrase, exclusion, field filters', () => {
+  assert.deepEqual(Core.parseQuery('"手冲咖啡" -广告 作者：小明').include,
+    [{ term: '手冲咖啡', field: null }, { term: '小明', field: 'author' }]);
+  assert.deepEqual(Core.parseQuery('-广告').exclude, [{ term: '广告', field: null }]);
+  // phrase must match as a whole: item 2 has the words split, item 1 has the phrase
+  assert.deepEqual(Core.searchItems(VIEWER_ITEMS, '"手冲咖啡"').map((i) => i.id), ['1']);
+  assert.deepEqual(Core.searchItems(VIEWER_ITEMS, '咖啡 -睡眠').map((i) => i.id), ['1']);
+  assert.deepEqual(Core.searchItems(VIEWER_ITEMS, 'author:小明').map((i) => i.id), ['1', '3']);
+  assert.deepEqual(Core.searchItems(VIEWER_ITEMS, '标题：猫').map((i) => i.id), ['3']);
+  assert.deepEqual(Core.searchItems(VIEWER_ITEMS, 'platform:知乎').map((i) => i.id), ['2', '3']);
+  assert.equal(Core.searchItems(VIEWER_ITEMS, '作者：不存在').length, 0);
+  // unknown field prefix is searched literally, never silently dropped
+  assert.equal(Core.parseQuery('foo:bar').include[0].term, 'foo:bar');
+});
+
+test('relevance sort: title hit beats excerpt hit; no query falls back to newest', () => {
+  const ranked = Core.filterItems(VIEWER_ITEMS, { query: '咖啡', sortBy: 'relevance' });
+  assert.deepEqual(ranked.map((i) => i.id), ['2', '1'],
+    'title-start hit (咖啡与睡眠) outranks title-middle hit (手冲咖啡入门)');
+  assert.ok(Core.relevanceScore(VIEWER_ITEMS[0], '手冲') >
+    Core.relevanceScore(VIEWER_ITEMS[1], '手冲'), 'title hit beats excerpt hit');
+  assert.deepEqual(
+    Core.filterItems(VIEWER_ITEMS, { query: '', sortBy: 'relevance' }).map((i) => i.id),
+    ['2', '3', '1'], 'empty query = backup-desc');
+});
+
+test('highlightSegments: longest term wins, no overlap, case-insensitive', () => {
+  assert.deepEqual(Core.highlightSegments('手冲咖啡真好喝', '咖啡 手冲咖啡'), [
+    { text: '手冲咖啡', hit: true }, { text: '真好喝', hit: false }]);
+  assert.deepEqual(Core.highlightSegments('Hello hello', 'HELLO'), [
+    { text: 'Hello', hit: true }, { text: ' ', hit: false }, { text: 'hello', hit: true }]);
+  assert.deepEqual(Core.highlightSegments('<script>', 'script'), [
+    { text: '<', hit: false }, { text: 'script', hit: true }, { text: '>', hit: false }],
+    'segments stay raw; viewer escapes each before <mark>');
+  assert.deepEqual(Core.highlightSegments('无命中', ''), [{ text: '无命中', hit: false }]);
+  assert.deepEqual(Core.highlightSegments('', '猫'), []);
+});
+
+test('paginate/facetCounts: viewer pages a large library, stats break down', () => {
+  const many = Array.from({ length: 250 }, (_, i) => ({ ...VIEWER_ITEMS[0], id: String(i) }));
+  const page = Core.paginate(many, 100, 100);
+  assert.equal(page.visible.length, 100);
+  assert.equal(page.hasMore, true);
+  assert.equal(page.nextShown, 200);
+  assert.equal(Core.paginate(many, 9999, 100).shown, 250, 'clamped to total');
+  assert.equal(Core.paginate([], 100, 100).hasMore, false);
+  const facets = Core.facetCounts(VIEWER_ITEMS);
+  assert.deepEqual(facets.byPlatform, { xiaohongshu: 1, zhihu: 2 });
+  assert.equal(facets.deleted, 1);
+  assert.equal(facets.authorCount, 2);
+});
+
+// ---------- v0.5: export / incremental / import ----------
+test('mergeItems: refreshed fields win, updated counts only real changes', () => {
+  const base = [{ key: 'xiaohongshu:a1', platform: 'xiaohongshu', id: 'a1',
+    url: 'https://www.xiaohongshu.com/explore/a1', title: '旧标题', author: '旧名字',
+    image: '', excerpt: '', firstSeenAt: NOW, lastSeenAt: NOW, possiblyDeleted: true }];
+  const again = [{ ...base[0], title: '新标题', author: '新名字',
+    image: 'https://example.com/c.jpg', possiblyDeleted: false }];
+  const r = Core.mergeItems(base, again, { now: '2026-12-14T00:00:00.000Z' });
+  assert.equal(r.added, 0);
+  assert.equal(r.updated, 1, 'title/author/cover/deleted-flag changed');
+  assert.equal(r.seen, 1);
+  assert.equal(r.items[0].title, '新标题', 'platform-side rename refreshes local copy');
+  assert.equal(r.items[0].author, '新名字');
+  assert.equal(r.items[0].firstSeenAt, NOW);
+  assert.equal(r.items[0].possiblyDeleted, false, 'seen again clears deleted flag');
+  // identical re-scan: seen but not updated; placeholder title never overwrites
+  const r2 = Core.mergeItems(r.items,
+    [{ ...again[0], title: '（无标题）', author: '', image: '' }],
+    { now: '2026-12-14T01:00:00.000Z' });
+  assert.equal(r2.updated, 0);
+  assert.equal(r2.items[0].title, '新标题');
+  assert.equal(r2.items[0].author, '新名字', 'empty incoming field keeps stored value');
+});
+
+test('mergeItems: duplicate/malformed incoming counted once, identity rebuilt', () => {
+  const dup = { key: 'fake:key', platform: 'zhihu', id: '999',
+    url: 'https://www.zhihu.com/question/42/answer/7', title: '回答',
+    author: '', image: '', excerpt: '', firstSeenAt: NOW, lastSeenAt: NOW };
+  const r = Core.mergeItems([null, { nope: true }], [dup, dup, null, { title: '无身份' }],
+    { now: NOW });
+  assert.equal(r.added, 1);
+  assert.equal(r.total, 1);
+  assert.equal(r.items[0].key, 'zhihu:42-7', 'key rebuilt from URL, fake key discarded');
+});
+
+test('import mode: earliest firstSeen, latest lastSeen, deleted flag survives', () => {
+  const existing = [{ key: 'zhihu:42-7', platform: 'zhihu', id: '42-7',
+    url: 'https://www.zhihu.com/question/42/answer/7', title: '回答', author: '',
+    image: '', excerpt: '', firstSeenAt: '2026-12-10T00:00:00.000Z',
+    lastSeenAt: '2026-12-12T00:00:00.000Z', possiblyDeleted: true }];
+  const imported = [{ ...existing[0], firstSeenAt: '2026-11-01T00:00:00.000Z',
+    lastSeenAt: '2026-11-02T00:00:00.000Z', possiblyDeleted: false }];
+  const r = Core.mergeItems(existing, imported,
+    { mode: 'import', now: '2026-12-14T00:00:00.000Z' });
+  assert.equal(r.items[0].firstSeenAt, '2026-11-01T00:00:00.000Z');
+  assert.equal(r.items[0].lastSeenAt, '2026-12-12T00:00:00.000Z',
+    'import does not fabricate a fresh platform confirmation');
+  assert.equal(r.items[0].possiblyDeleted, true);
+});
+
+test('parseImportJson: round-trip, bare array, broken entries skipped, junk rejected', () => {
+  const items = Core.cardsFromAnchors(
+    anchorsFromFixture('zhihu-favorites.html', 'List-item'),
+    'zhihu', 'https://www.zhihu.com/', NOW);
+  const back = Core.parseImportJson(Core.itemsToJson(items, NOW));
+  assert.equal(back.items.length, 3);
+  assert.equal(back.skipped, 0);
+  assert.deepEqual(back.items.map((i) => i.key).sort(),
+    items.map((i) => i.key).sort(), 'export -> import identity preserved');
+  const bare = Core.parseImportJson(JSON.stringify([items[0], { title: '坏条目' }, null]));
+  assert.equal(bare.items.length, 1);
+  assert.equal(bare.skipped, 2);
+  assert.throws(() => Core.parseImportJson('not json'), /不是有效的 JSON/);
+  assert.throws(() => Core.parseImportJson('{"app":"Other","items":[]}'), /不是 FavVault/);
+  assert.throws(() => Core.parseImportJson('{"hello":1}'), /没有找到收藏列表/);
+  // javascript: URLs never survive import
+  const evil = Core.parseImportJson(JSON.stringify([{ platform: 'zhihu', id: '1',
+    url: 'javascript:alert(1)', title: 'x' }]));
+  assert.equal(evil.items.length, 0);
+  assert.equal(evil.skipped, 1);
+});
+
+test('markdown export v0.5: frontmatter, index file, safe links', () => {
+  const items = [
+    { key: 'xiaohongshu:a1', platform: 'xiaohongshu', id: 'a1',
+      url: 'https://www.xiaohongshu.com/explore/a1', title: '标题: 带"引号"',
+      author: '小满', image: 'https://example.com/a(1).jpg', excerpt: '摘要',
+      firstSeenAt: NOW, lastSeenAt: NOW, possiblyDeleted: true },
+    { key: 'zhihu:9', platform: 'zhihu', id: '9',
+      url: 'https://www.zhihu.com/question/9', title: '知乎问题', author: '',
+      image: '', excerpt: '', firstSeenAt: NOW, lastSeenAt: NOW },
+  ];
+  const files = Core.itemsToMarkdownFiles(items, { index: true, exportedAt: NOW });
+  assert.equal(files.length, 3);
+  const md = files[0].content;
+  assert.ok(md.startsWith('---\ntitle: "标题: 带\\"引号\\""'), 'YAML frontmatter escaped');
+  assert.match(md, /possibly_deleted_on_platform: true/);
+  assert.match(md, /原链接：<https:\/\/www\.xiaohongshu\.com\/explore\/a1>/);
+  assert.match(md, /!\[\]\(<https:\/\/example\.com\/a\(1\)\.jpg>\)/,
+    'parenthesised image URL stays a valid markdown link');
+  const index = files[2];
+  assert.equal(index.name, '索引.md');
+  assert.match(index.content, /共 2 条/);
+  assert.match(index.content, /## 小红书/);
+  assert.match(index.content, /## 知乎/);
+  assert.ok(index.content.includes(encodeURIComponent(files[0].name.split('/')[1])),
+    'index links to the actual (deduped) filename');
+  assert.equal(Core.itemsToMarkdownFiles(items).length, 2, 'no index unless asked');
+});
+
+test('exportFilename: dated, filtered subset labelled', () => {
+  assert.equal(Core.exportFilename('markdown', '2026-12-14T10:00:00Z', false),
+    'favvault-markdown-2026-12-14.zip');
+  assert.equal(Core.exportFilename('json', '2026-12-14T10:00:00Z', true),
+    'favvault-2026-12-14-筛选结果.json');
+  assert.equal(Core.sanitizeFilename('标题...   '), '标题',
+    'trailing dots/spaces stripped for Windows');
 });

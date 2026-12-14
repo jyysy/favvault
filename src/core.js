@@ -253,43 +253,119 @@
   }
 
   /*
-   * Incremental merge.
-   * - New items are added; existing items keep firstSeenAt, refresh lastSeenAt
-   *   and fill in any missing fields.
-   * - Items not seen in this scan are kept (platform deletion must not erase
-   *   the local copy). They are only flagged possiblyDeleted when the caller
-   *   says the scan was complete (scanComplete=true) for that platform.
+   * Normalize one stored/imported item, or return null if it has no usable
+   * identity. The key is always rebuilt as platform:id so a hand-edited or
+   * corrupted export cannot create duplicate identities under fake keys.
+   * With requireUrl (imports), items without an http(s) link are rejected;
+   * without it (local storage), identity alone is enough — local data is
+   * never dropped just because a field went missing.
+   */
+  function normalizeItem(raw, opts) {
+    const o = opts || {};
+    if (!raw || typeof raw !== 'object') return null;
+    let platform = cleanText(raw.platform);
+    const url = cleanText(raw.url);
+    if (!PLATFORM_LABEL[platform]) platform = url ? detectPlatform(url) : '';
+    if (!PLATFORM_LABEL[platform]) return null;
+    let id = cleanText(raw.id);
+    if (url) {
+      const fromUrl = extractId(platform, url);
+      if (fromUrl) id = fromUrl;
+    }
+    if (!id) return null;
+    const httpUrl = /^https?:\/\//i.test(url) ? canonicalUrl(platform, url) : '';
+    if (o.requireUrl && !httpUrl) return null;
+    const validDate = (v) => {
+      const t = cleanText(v);
+      return t && !Number.isNaN(Date.parse(t)) ? new Date(t).toISOString() : '';
+    };
+    return {
+      key: platform + ':' + id,
+      platform,
+      id,
+      url: httpUrl,
+      title: cleanText(raw.title).slice(0, 200) || '（无标题）',
+      author: cleanText(raw.author).slice(0, 60),
+      image: cleanImageUrl(raw.image),
+      excerpt: cleanText(raw.excerpt).slice(0, 500),
+      firstSeenAt: validDate(raw.firstSeenAt),
+      lastSeenAt: validDate(raw.lastSeenAt),
+      possiblyDeleted: raw.possiblyDeleted === true,
+    };
+  }
+
+  /*
+   * Incremental merge (scan mode, the default).
+   * - New items are added; existing items keep firstSeenAt, refresh
+   *   lastSeenAt, and take the latest non-empty title/author/cover/excerpt
+   *   (a renamed author or fixed title on the platform should not stay
+   *   stale locally forever; a placeholder （无标题） never overwrites).
+   * - `updated` counts only items whose stored fields actually changed;
+   *   `seen` counts every distinct item in this scan.
+   * - Items not seen in this scan are kept (platform deletion must not
+   *   erase the local copy). They are only flagged possiblyDeleted when
+   *   the caller says the scan was complete for that platform.
+   * Import mode (opts.mode === 'import', restoring a JSON export) differs:
+   * firstSeenAt keeps the earliest, lastSeenAt the latest of the two
+   * records (importing is not a platform re-confirmation, so it must not
+   * fabricate a fresh lastSeenAt), and a possiblyDeleted flag on either
+   * side survives.
    */
   function mergeItems(existing, incoming, opts) {
     const o = opts || {};
     const now = o.now || new Date().toISOString();
+    const isImport = o.mode === 'import';
     const map = new Map();
-    for (const it of existing || []) map.set(it.key, { ...it });
+    for (const raw of existing || []) {
+      const it = normalizeItem(raw);
+      if (it && !map.has(it.key)) map.set(it.key, it);
+    }
+    // Dedupe incoming by identity first: the same item twice in one scan
+    // or import file is one item, counted once.
+    const incomingByKey = new Map();
+    for (const raw of incoming || []) {
+      const it = normalizeItem(raw, { requireUrl: isImport });
+      if (it) incomingByKey.set(it.key, it);
+    }
     let added = 0, updated = 0;
     const seenKeys = new Set();
-    for (const inc of incoming || []) {
+    for (const inc of incomingByKey.values()) {
       seenKeys.add(inc.key);
       const prev = map.get(inc.key);
       if (!prev) {
-        map.set(inc.key, { ...inc, firstSeenAt: inc.firstSeenAt || now, lastSeenAt: now, possiblyDeleted: false });
+        map.set(inc.key, {
+          ...inc,
+          firstSeenAt: inc.firstSeenAt || now,
+          lastSeenAt: isImport ? (inc.lastSeenAt || inc.firstSeenAt || now) : now,
+          possiblyDeleted: isImport ? inc.possiblyDeleted : false,
+        });
         added++;
-      } else {
-        const merged = {
-          ...prev,
-          title: prev.title && prev.title !== '（无标题）' ? prev.title : inc.title,
-          author: prev.author || inc.author,
-          image: prev.image || inc.image,
-          excerpt: prev.excerpt || inc.excerpt,
-          url: inc.url || prev.url,
-          lastSeenAt: now,
-          possiblyDeleted: false,
-        };
-        map.set(inc.key, merged);
-        updated++;
+        continue;
       }
+      const merged = { ...prev };
+      if (inc.title && inc.title !== '（无标题）') merged.title = inc.title;
+      if (inc.author) merged.author = inc.author;
+      if (inc.image) merged.image = inc.image;
+      if (inc.excerpt) merged.excerpt = inc.excerpt;
+      if (inc.url) merged.url = inc.url;
+      if (isImport) {
+        const firsts = [prev.firstSeenAt, inc.firstSeenAt].filter(Boolean).sort();
+        const lasts = [prev.lastSeenAt, inc.lastSeenAt].filter(Boolean).sort();
+        merged.firstSeenAt = firsts[0] || now;
+        merged.lastSeenAt = lasts[lasts.length - 1] || merged.firstSeenAt;
+        merged.possiblyDeleted = prev.possiblyDeleted || inc.possiblyDeleted;
+      } else {
+        merged.firstSeenAt = prev.firstSeenAt || inc.firstSeenAt || now;
+        merged.lastSeenAt = now;
+        merged.possiblyDeleted = false;
+      }
+      const changed = ['title', 'author', 'image', 'excerpt', 'url', 'possiblyDeleted']
+        .some((f) => merged[f] !== prev[f]);
+      if (changed) updated++;
+      map.set(inc.key, merged);
     }
     let flagged = 0;
-    if (o.scanComplete && o.platform) {
+    if (!isImport && o.scanComplete && o.platform) {
       for (const it of map.values()) {
         if (it.platform === o.platform && !seenKeys.has(it.key) && !it.possiblyDeleted) {
           it.possiblyDeleted = true;
@@ -299,28 +375,153 @@
     }
     const items = [...map.values()].sort((a, b) =>
       String(b.firstSeenAt).localeCompare(String(a.firstSeenAt)));
-    return { items, added, updated, flagged, total: items.length };
+    return { items, added, updated, seen: seenKeys.size, flagged, total: items.length };
   }
 
   // ---------- search / filter / sort ----------
+  /*
+   * Query syntax (viewer search box):
+   *   猫 咖啡            both words must match (AND, any field)
+   *   "手冲咖啡"          quoted phrase must match as a whole
+   *   -广告               exclude items containing the word
+   *   author:小明 / 作者：小明 / title:猫 / 标题：猫 / platform:知乎
+   * Field values may be quoted: author:"李 小明".
+   */
+  const FIELD_ALIASES = {
+    author: 'author', '作者': 'author',
+    title: 'title', '标题': 'title',
+    platform: 'platform', '平台': 'platform',
+    excerpt: 'excerpt', '摘要': 'excerpt',
+  };
+
+  function parseQuery(query) {
+    const raw = String(query == null ? '' : query).replace(/　/g, ' ');
+    const include = [], exclude = [];
+    const re = /(-)?(?:([A-Za-z]+|[一-鿿]{2})[:：])?(?:"([^"]+)"|“([^”]+)”|(\S+))/g;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      const term = cleanText(m[3] || m[4] || m[5]).toLowerCase();
+      if (!term) continue;
+      const field = m[2] ? (FIELD_ALIASES[m[2].toLowerCase()] || null) : null;
+      // Unknown "foo:bar" is searched literally, not silently dropped.
+      const entry = field ? { term, field } : { term: m[2] ? (m[2] + ':' + term) : term, field: null };
+      (m[1] ? exclude : include).push(entry);
+    }
+    return { include, exclude };
+  }
+
+  function fieldText(item, field) {
+    if (field === 'platform') {
+      return ((PLATFORM_LABEL[item.platform] || '') + ' ' + (item.platform || '')).toLowerCase();
+    }
+    return cleanText(item[field]).toLowerCase();
+  }
+
+  function haystack(item) {
+    return [item.title, item.author, item.excerpt, item.url, PLATFORM_LABEL[item.platform] || '']
+      .map(cleanText).join(' ').toLowerCase();
+  }
+
+  function matchesEntry(item, entry, hay) {
+    return entry.field ? fieldText(item, entry.field).includes(entry.term) : hay.includes(entry.term);
+  }
+
   // status: 'all' | 'alive' | 'deleted' (platform possibly deleted, local kept)
   function searchItems(items, query, platform, status) {
-    const q = cleanText(query).toLowerCase();
+    const parsed = parseQuery(query);
     return (items || []).filter((it) => {
       if (!it || typeof it !== 'object') return false;
       if (platform && platform !== 'all' && it.platform !== platform) return false;
       if (status === 'deleted' && !it.possiblyDeleted) return false;
       if (status === 'alive' && it.possiblyDeleted) return false;
-      if (!q) return true;
-      const hay = [it.title, it.author, it.excerpt, it.url, PLATFORM_LABEL[it.platform] || '']
-        .map(cleanText).join(' ').toLowerCase();
-      return q.split(' ').every((word) => hay.includes(word));
+      if (!parsed.include.length && !parsed.exclude.length) return true;
+      const hay = haystack(it);
+      return parsed.include.every((e) => matchesEntry(it, e, hay)) &&
+        !parsed.exclude.some((e) => matchesEntry(it, e, hay));
     });
+  }
+
+  // Title hits outrank author hits, which outrank excerpt hits; a term at
+  // the very start of the title is the strongest signal.
+  function relevanceScore(item, query) {
+    const parsed = typeof query === 'string' || query == null ? parseQuery(query) : query;
+    let score = 0;
+    for (const e of parsed.include) {
+      if (e.field) { if (fieldText(item, e.field).includes(e.term)) score += 8; continue; }
+      const title = cleanText(item.title).toLowerCase();
+      if (title.startsWith(e.term)) score += 14;
+      else if (title.includes(e.term)) score += 10;
+      if (cleanText(item.author).toLowerCase().includes(e.term)) score += 6;
+      if (cleanText(item.excerpt).toLowerCase().includes(e.term)) score += 3;
+      if (cleanText(item.url).toLowerCase().includes(e.term)) score += 1;
+    }
+    return score;
   }
 
   function filterItems(items, opts) {
     const o = opts || {};
-    return sortItems(searchItems(items, o.query, o.platform, o.status), o.sortBy);
+    const found = searchItems(items, o.query, o.platform, o.status);
+    if (o.sortBy === 'relevance') {
+      const parsed = parseQuery(o.query);
+      if (!parsed.include.length) return sortItems(found, 'backup-desc');
+      return found.sort((a, b) =>
+        relevanceScore(b, parsed) - relevanceScore(a, parsed) ||
+        String(b.firstSeenAt || '').localeCompare(String(a.firstSeenAt || '')));
+    }
+    return sortItems(found, o.sortBy);
+  }
+
+  /*
+   * Split text into [{text, hit}] segments for search highlighting.
+   * Longest terms win, matches never overlap, case-insensitive.
+   * The viewer escapes each segment before wrapping hits in <mark>.
+   */
+  function highlightSegments(text, query) {
+    const s = String(text == null ? '' : text);
+    const terms = [...new Set(parseQuery(query).include.map((e) => e.term))]
+      .filter(Boolean).sort((a, b) => b.length - a.length);
+    if (!s || !terms.length) return s ? [{ text: s, hit: false }] : [];
+    const lower = s.toLowerCase();
+    const segments = [];
+    let i = 0, plainStart = 0;
+    while (i < s.length) {
+      const term = terms.find((t) => lower.startsWith(t, i));
+      if (!term) { i++; continue; }
+      if (i > plainStart) segments.push({ text: s.slice(plainStart, i), hit: false });
+      segments.push({ text: s.slice(i, i + term.length), hit: true });
+      i += term.length;
+      plainStart = i;
+    }
+    if (plainStart < s.length) segments.push({ text: s.slice(plainStart), hit: false });
+    return segments;
+  }
+
+  // Viewer renders in pages so a library of thousands stays responsive;
+  // export always uses the full filtered list, never just the visible page.
+  function paginate(items, shown, pageSize) {
+    const list = Array.isArray(items) ? items : [];
+    const size = clampInt(pageSize, 1, 1000, 100);
+    const count = Math.min(list.length, Math.max(size, clampInt(shown, 1, 100000, size)));
+    return {
+      visible: list.slice(0, count),
+      total: list.length,
+      shown: count,
+      hasMore: count < list.length,
+      nextShown: Math.min(list.length, count + size),
+    };
+  }
+
+  function facetCounts(items) {
+    const list = (items || []).filter((it) => it && typeof it === 'object');
+    const byPlatform = {};
+    const authors = new Set();
+    let deleted = 0;
+    for (const it of list) {
+      byPlatform[it.platform || 'generic'] = (byPlatform[it.platform || 'generic'] || 0) + 1;
+      if (cleanText(it.author)) authors.add(cleanText(it.author));
+      if (it.possiblyDeleted) deleted++;
+    }
+    return { total: list.length, byPlatform, deleted, alive: list.length - deleted, authorCount: authors.size };
   }
 
   // sortBy: 'backup-desc' (default, newest backup first) | 'backup-asc'
@@ -414,54 +615,138 @@
     return { stop: false, reason: '', scanComplete: false };
   }
 
-  // ---------- export ----------
+  // ---------- export / import ----------
   function sanitizeFilename(name, fallback) {
     const s = cleanText(name)
       .replace(/[\\/:*?"<>|#\n\r\t]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim()
-      .slice(0, 60);
+      .slice(0, 60)
+      .replace(/[. ]+$/, ''); // trailing dots/spaces break Windows filenames
     return s || fallback || 'untitled';
   }
 
+  // YAML double-quoted scalar: JSON string syntax is valid YAML here and
+  // safely carries quotes, colons and CJK text into Obsidian etc.
+  function yamlString(v) { return JSON.stringify(cleanText(v)); }
+
   function itemToMarkdown(item) {
-    const lines = [];
-    lines.push('# ' + (item.title || '（无标题）'));
+    const it = normalizeItem(item) || item || {};
+    const title = cleanText(it.title) || '（无标题）';
+    const lines = [
+      '---',
+      'title: ' + yamlString(title),
+      'platform: ' + yamlString(PLATFORM_LABEL[it.platform] || it.platform || ''),
+    ];
+    if (it.author) lines.push('author: ' + yamlString(it.author));
+    if (it.url) lines.push('url: ' + yamlString(it.url));
+    if (it.firstSeenAt) lines.push('backed_up_at: ' + yamlString(it.firstSeenAt));
+    if (it.lastSeenAt) lines.push('last_confirmed_at: ' + yamlString(it.lastSeenAt));
+    if (it.possiblyDeleted) lines.push('possibly_deleted_on_platform: true');
+    lines.push('tags: [favvault, ' + yamlString(PLATFORM_LABEL[it.platform] || '收藏') + ']');
+    lines.push('---', '', '# ' + title, '');
+    lines.push('- 平台：' + (PLATFORM_LABEL[it.platform] || it.platform || ''));
+    if (it.author) lines.push('- 作者：' + cleanText(it.author));
+    if (it.url) lines.push('- 原链接：<' + it.url + '>');
+    lines.push('- 首次备份：' + (it.firstSeenAt || ''));
+    lines.push('- 最近确认：' + (it.lastSeenAt || ''));
+    if (it.possiblyDeleted) lines.push('- 状态：平台上可能已删除（本地保留）');
     lines.push('');
-    lines.push('- 平台：' + (PLATFORM_LABEL[item.platform] || item.platform));
-    if (item.author) lines.push('- 作者：' + item.author);
-    lines.push('- 原链接：' + item.url);
-    lines.push('- 首次备份：' + (item.firstSeenAt || ''));
-    lines.push('- 最近确认：' + (item.lastSeenAt || ''));
-    if (item.possiblyDeleted) lines.push('- 状态：平台上可能已删除（本地保留）');
-    lines.push('');
-    if (item.image) { lines.push('![](' + item.image + ')'); lines.push(''); }
-    if (item.excerpt) { lines.push(item.excerpt); lines.push(''); }
+    // Angle-bracket destination so URLs containing parentheses stay valid.
+    if (it.image) { lines.push('![](<' + it.image + '>)'); lines.push(''); }
+    if (it.excerpt) { lines.push(cleanText(it.excerpt)); lines.push(''); }
     return lines.join('\n');
   }
 
-  // One .md file per item, grouped into per-platform folders inside the zip.
-  function itemsToMarkdownFiles(items) {
+  /*
+   * One .md file per item, grouped into per-platform folders inside the
+   * zip. With opts.index, a root 索引.md links every file (relative links,
+   * grouped by platform) so the unzipped folder is browsable as-is.
+   */
+  function itemsToMarkdownFiles(items, opts) {
+    const o = opts || {};
     const used = new Set();
-    return (items || []).map((item) => {
-      const folder = PLATFORM_LABEL[item.platform] || item.platform;
+    const files = [];
+    const indexRows = [];
+    for (const raw of items || []) {
+      const item = normalizeItem(raw) || raw || {};
+      const folder = PLATFORM_LABEL[item.platform] || item.platform || '其他';
       let base = sanitizeFilename(item.title, item.id);
       let name = folder + '/' + base + '.md';
       let n = 2;
       while (used.has(name)) { name = folder + '/' + base + ' (' + n++ + ').md'; }
       used.add(name);
-      return { name, content: itemToMarkdown(item) };
-    });
+      files.push({ name, content: itemToMarkdown(item) });
+      indexRows.push({ folder, name, item });
+    }
+    if (o.index && files.length) {
+      const lines = ['# FavVault 收藏索引', ''];
+      lines.push('共 ' + files.length + ' 条，导出于 ' +
+        (o.exportedAt || new Date().toISOString()) + '。', '');
+      let lastFolder = '';
+      for (const row of indexRows) {
+        if (row.folder !== lastFolder) {
+          lines.push('## ' + row.folder, '');
+          lastFolder = row.folder;
+        }
+        const title = cleanText(row.item.title) || '（无标题）';
+        const link = row.name.split('/').map(encodeURIComponent).join('/');
+        lines.push('- [' + title.replace(/[\[\]]/g, '') + '](' + link + ')' +
+          (row.item.author ? ' — ' + cleanText(row.item.author) : '') +
+          (row.item.possiblyDeleted ? '（平台可能已删除，本地保留）' : ''));
+      }
+      lines.push('');
+      files.push({ name: '索引.md', content: lines.join('\n') });
+    }
+    return files;
   }
 
   function itemsToJson(items, exportedAt) {
+    const normalized = (items || []).map((it) => normalizeItem(it)).filter(Boolean);
     return JSON.stringify({
       app: 'FavVault',
       version: 1,
       exportedAt: exportedAt || new Date().toISOString(),
-      count: (items || []).length,
-      items: items || [],
+      count: normalized.length,
+      items: normalized,
     }, null, 2);
+  }
+
+  /*
+   * Parse a FavVault JSON export back into items (restore / move to a new
+   * browser). Accepts the exported envelope or a bare items array.
+   * Throws an Error with a user-readable message on anything else;
+   * individually broken entries are skipped and counted, not fatal.
+   */
+  function parseImportJson(text) {
+    let data;
+    try { data = JSON.parse(String(text == null ? '' : text)); }
+    catch { throw new Error('这个文件不是有效的 JSON，无法导入'); }
+    const list = Array.isArray(data) ? data
+      : (data && Array.isArray(data.items) ? data.items : null);
+    if (!list) throw new Error('文件里没有找到收藏列表，请选择 FavVault 导出的 JSON 文件');
+    if (!Array.isArray(data) && data.app && data.app !== 'FavVault') {
+      throw new Error('这不是 FavVault 导出的文件（app=' + cleanText(data.app) + '）');
+    }
+    if (list.length > 20000) throw new Error('文件里的收藏超过 20000 条，已拒绝导入以免卡死浏览器');
+    const byKey = new Map();
+    let skipped = 0;
+    for (const raw of list) {
+      const it = normalizeItem(raw, { requireUrl: true });
+      if (!it) { skipped++; continue; }
+      byKey.set(it.key, it);
+    }
+    return { items: [...byKey.values()], skipped, total: list.length };
+  }
+
+  // Dated export filename; a filtered subset is labelled as such so it is
+  // never mistaken for a full-library backup.
+  function exportFilename(kind, dateIso, filtered) {
+    const day = (cleanText(dateIso) || new Date().toISOString()).slice(0, 10);
+    const suffix = filtered ? '-筛选结果' : '';
+    return kind === 'markdown'
+      ? 'favvault-markdown-' + day + suffix + '.zip'
+      : 'favvault-' + day + suffix + '.json';
   }
 
   // ---------- minimal ZIP writer (store, no compression) ----------
@@ -543,10 +828,12 @@
     detectPlatform, PLATFORM_LABEL, extractId, canonicalUrl, cleanText,
     cardsFromAnchors, dedupeAnchors, anchorRichness, pickTitle, pickAuthor,
     pickExcerpt, parseSrcset, pickImageUrl,
-    mergeItems, searchItems, filterItems, sortItems,
+    mergeItems, normalizeItem, searchItems, filterItems, sortItems,
+    parseQuery, relevanceScore, highlightSegments, paginate, facetCounts,
     coverState, cleanImageUrl, COLLECT_DEFAULTS, normalizeCollectOptions,
     randomDelayMs, collectStopDecision, sanitizeFilename,
-    itemToMarkdown, itemsToMarkdownFiles, itemsToJson, crc32, createZip,
+    itemToMarkdown, itemsToMarkdownFiles, itemsToJson, parseImportJson,
+    exportFilename, crc32, createZip,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   global.FavVaultCore = api;

@@ -76,6 +76,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         // Progress is consumed by the popup directly; just acknowledge here
         // so it does not surface as an "unknown message" error.
         sendResponse({ ok: true });
+      } else if (msg.type === 'FAVVAULT_IMPORT') {
+        // Restore a JSON export: merge (never replace) in import mode, so
+        // importing an old file cannot erase newer local backups or clear
+        // possiblyDeleted flags. Items are re-normalized inside mergeItems.
+        const existing = await loadItems();
+        const result = Core.mergeItems(existing, msg.items || [], { mode: 'import' });
+        await saveItems(result.items);
+        sendResponse({ ok: true, result: {
+          added: result.added, updated: result.updated,
+          seen: result.seen, total: result.total,
+        } });
       } else if (msg.type === 'FAVVAULT_LIST') {
         sendResponse({ ok: true, items: await loadItems() });
       } else if (msg.type === 'FAVVAULT_STATS') {

@@ -11,7 +11,7 @@
     <p class="hint">你的收藏都在本地。搜得到、导得走、平台删了也不怕。</p>
   </header>
   <div class="toolbar">
-    <input id="search" type="search" placeholder="搜索标题、作者、内容…（多个词用空格隔开）">
+    <input id="search" type="search" placeholder="搜索… 多个词用空格；&quot;短语&quot;；-排除词；作者：小明（按 / 快速聚焦）">
     <select id="platform" aria-label="按平台筛选">
       <option value="all">全部平台</option>
       <option value="xiaohongshu">小红书</option>
@@ -24,15 +24,21 @@
     </select>
     <select id="sort" aria-label="排序方式">
       <option value="backup-desc" selected>备份时间：新 → 旧</option>
+      <option value="relevance">相关度（配合搜索）</option>
       <option value="backup-asc">备份时间：旧 → 新</option>
       <option value="confirmed-desc">最近确认优先</option>
       <option value="title">按标题</option>
     </select>
+    <button id="clearFilters" hidden>清除筛选</button>
     <button id="exportMd">导出 Markdown (.zip)</button>
     <button id="exportJson">导出 JSON</button>
+    <button id="importJson" title="把之前导出的 JSON 导回收藏库（换浏览器/恢复时用），与现有收藏合并去重">导入 JSON</button>
+    <input id="importFile" type="file" accept=".json,application/json" hidden>
   </div>
   <p id="count" class="stats"></p>
+  <p id="notice" class="stats" role="status" hidden></p>
   <main id="list" class="list"></main>
+  <button id="loadMore" class="load-more" hidden>显示更多</button>
   <section id="empty" class="empty" hidden>
     <h2>还没有备份过收藏</h2>
     <ol class="empty-steps">
