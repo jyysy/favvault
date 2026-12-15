@@ -17,12 +17,12 @@ FavVault 是一个开源的 Chrome 扩展，解决这一件事：
 
 > **当前状态（v0.6，MVP 计划 2026-12-16 上架）**：已在真实登录态全链路实测（2026-12-14，Chrome，本地备份 355 条：加载/备份/增量去重/停止/上限/搜索/封面/导出均正常）；实测发现的 3 个 P1（知乎作者与摘要丢失、误抓作者主页链接、小红书「完整扫描」误判）与 1 个 P3 已在 v0.6 修复并加回归测试，**修复后尚待真机回归确认**。44 个自动化测试全部通过，详情见 [docs/TESTING.md](docs/TESTING.md)。
 
-## 安装（开发者模式，正式上架前）
+## 安装（暂不上 Chrome 商店，手动加载）
 
-1. 下载/克隆本仓库到本地：`git clone https://github.com/jyysy/favvault.git`
+1. 在本仓库 [Releases](https://github.com/jyysy/favvault/releases) 下载最新版 `favvault-vX.Y.Z.zip` 并解压，得到 `favvault` 文件夹（也可以 `git clone https://github.com/jyysy/favvault.git`）。
 2. 打开 Chrome，地址栏输入 `chrome://extensions`，打开右上角「开发者模式」。
-3. 点「加载已解压的扩展程序」，选择本仓库根目录。
-4. 工具栏出现 FavVault 图标即安装成功。
+3. 点「加载已解压的扩展程序」，选择解压出的 `favvault` 文件夹（克隆的选仓库根目录）。
+4. 工具栏出现 FavVault 图标即安装成功。更新时下载新版 zip 解压覆盖后，在扩展页点刷新即可，本地收藏库不会丢。
 
 ## 使用
 
